@@ -1,0 +1,164 @@
+name: 发布（Thunderstore + DysonTools）
+
+# 只做「上传」，编译留在本机（Actions 拿不到游戏自带的 Assembly-CSharp.dll / UnityEngine.dll）。
+# 本机流程：改版本号 → 本地打包出 <Mod>-<版本>.zip → 创建 GitHub Release 并附上 zip。
+# 触发方式：
+#   1. 创建/发布 GitHub Release → 自动把该 Release 里的 zip 上传 Thunderstore 和自建 DysonTools 模组站
+#   2. Actions 页面手动 Run workflow（版本号留空则取最新 Release）→ 同样从对应 Release 取包；
+#      勾选 dysontools_only 可只补传模组站、跳过 Thunderstore
+#
+# 需要的仓库配置：
+#   Secret   THUNDERSTORE    thunderstore.io 上 blacksnipebiu 团队的 API token
+#   Secret   MY_DYSONWEB     DysonTools 站点的 AdminToken（X-Admin-Token）
+#   Variable DYSONTOOLS_URL  站点根地址（不带 PathBase），例 http://43.143.73.172:27105
+# 没配 DYSONTOOLS_URL 时只传 Thunderstore。
+
+on:
+  release:
+    types: [published]
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "要发布的版本号（对应标签 v<版本>）；留空则取最新 Release"
+        required: false
+        default: ""
+      dysontools_only:
+        description: "只上传到自建 DysonTools 模组站（跳过 Thunderstore，用于补传/验证）"
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+concurrency:
+  group: publish-${{ github.event.release.tag_name || inputs.version }}
+  cancel-in-progress: false
+
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: 解析版本号
+        id: v
+        env:
+          GH_TOKEN: ${{ github.token }}
+          INPUT_VERSION: ${{ inputs.version }}
+          RELEASE_TAG: ${{ github.event.release.tag_name }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          v="${RELEASE_TAG:-$INPUT_VERSION}"
+          if [ -z "$v" ]; then
+            v=$(gh release view --json tagName --jq .tagName)
+          fi
+          v="${v#v}"
+          echo "version=$v" >> "$GITHUB_OUTPUT"
+          echo "准备发布版本：$v"
+
+      - name: 从 Release 下载包
+        env:
+          GH_TOKEN: ${{ github.token }}
+          V: ${{ steps.v.outputs.version }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          for i in $(seq 1 6); do
+            if gh release download "v$V" --pattern "*.zip" --dir . --clobber; then
+              echo "已下载："; ls -l *.zip
+              exit 0
+            fi
+            echo "Release 附件还没就绪，等待 10 秒（第 $i 次）"
+            sleep 10
+          done
+          echo "::error::v$V 的 Release 里没有 zip 附件"
+          exit 1
+
+      - name: 读取包内 manifest 并校验版本
+        id: pkg
+        env:
+          V: ${{ steps.v.outputs.version }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          zip=$(ls -1 *"$V"*.zip 2>/dev/null | head -1 || true)
+          if [ -z "$zip" ]; then zip=$(ls -1 *.zip | head -1); fi
+          echo "包文件：$zip"
+          python3 - "$zip" "$V" <<'PY'
+          import json, os, sys, zipfile
+          path, want = sys.argv[1], sys.argv[2]
+          z = zipfile.ZipFile(path)
+          cands = [n for n in z.namelist() if n.lower().endswith("manifest.json")]
+          if not cands:
+              sys.exit(f"{path} 里没有 manifest.json")
+          cands.sort(key=len)  # 根目录的优先
+          data = json.loads(z.read(cands[0]).decode("utf-8-sig"))
+          got = str(data.get("version_number", ""))
+          print(f"manifest: {cands[0]}  name={data.get('name')}  version={got}")
+          if got != want:
+              sys.exit(f"包内版本 {got} 与要发布的 {want} 不一致")
+          modinfo = {k: data.get(k, "") for k in ("name", "version_number", "website_url")}
+          json.dump(modinfo, open("modinfo.json", "w", encoding="utf-8"), ensure_ascii=False)
+          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as f:
+              f.write(f"zip={path}\n")
+              f.write(f"name={data.get('name', '')}\n")
+              f.write(f"version={got}\n")
+              f.write(f"website={data.get('website_url', '')}\n")
+              f.write(f"description={data.get('description', '')}\n")
+          PY
+
+      - name: 检查上传凭据
+        id: cfg
+        env:
+          TS: ${{ secrets.THUNDERSTORE }}
+          DT: ${{ secrets.MY_DYSONWEB }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [ -n "$TS" ]; then echo "ts=true" >> "$GITHUB_OUTPUT"
+          else echo "::warning::本仓库未配置 Secret THUNDERSTORE，跳过 Thunderstore"; echo "ts=false" >> "$GITHUB_OUTPUT"; fi
+          if [ -n "$DT" ]; then echo "dt=true" >> "$GITHUB_OUTPUT"
+          else echo "::warning::本仓库未配置 Secret MY_DYSONWEB，跳过 DysonTools"; echo "dt=false" >> "$GITHUB_OUTPUT"; fi
+
+      - name: 上传到 Thunderstore
+        if: steps.cfg.outputs.ts == 'true' && (github.event_name == 'release' || !inputs.dysontools_only)
+        uses: GreenTF/upload-thunderstore-package@v4.3
+        with:
+          namespace: blacksnipebiu
+          name: ${{ steps.pkg.outputs.name }}
+          version: ${{ steps.pkg.outputs.version }}
+          community: dyson-sphere-program
+          repo: thunderstore.io
+          description: ${{ steps.pkg.outputs.description }}
+          website: ${{ steps.pkg.outputs.website }}
+          token: ${{ secrets.THUNDERSTORE }}
+          file: ${{ steps.pkg.outputs.zip }}
+
+      # 自建 DysonTools 模组站（POST {站点}/File/AdminUploadFile，X-Admin-Token，type=Mod）。
+      # 站点不在公网时 GitHub 托管 runner 连不上：那就别配 DYSONTOOLS_URL，
+      # 改在本机发布时跑 scripts/publish-dysontools.ps1。
+      - name: 上传到 DysonTools 模组站
+        if: steps.cfg.outputs.dt == 'true' && vars.DYSONTOOLS_URL != ''
+        env:
+          DYSONTOOLS_URL: ${{ vars.DYSONTOOLS_URL }}
+          MY_DYSONWEB: ${{ secrets.MY_DYSONWEB }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          body=$(curl -sS -w '\n%{http_code}' -X POST "${DYSONTOOLS_URL%/}/File/AdminUploadFile" \
+                   -H "X-Admin-Token: ${MY_DYSONWEB}" \
+                   -F "file=@${{ steps.pkg.outputs.zip }}" -F 'type=Mod' \
+                   -F 'modInfo=<modinfo.json' --max-time 300)
+          code=${body##*$'\n'}
+          text=${body%$'\n'*}
+          echo "HTTP $code $text"
+          # 服务端按 md5 去重：同 md5 + 同文件名回 400「文件已存在」，按已发布处理
+          case "$text" in
+            *文件已存在*) echo "::warning::服务端已有相同内容的文件，按已发布处理"; exit 0 ;;
+          esac
+          if [ "$code" != "200" ]; then
+            echo "::error::DysonTools 上传失败（HTTP $code）：$text"
+            exit 1
+          fi
+          echo "已上传到 DysonTools 模组站"
